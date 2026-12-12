@@ -24,12 +24,97 @@ from aiogram.types import (
     Message,
 )
 from cachetools import TTLCache
-# ... existing code ...
+
+try:
+    from aiogram.types import MessageOriginChannel
+except ImportError:
+    MessageOriginChannel = None
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _get_bot_token() -> str:
+    for key in ("BOT_TOKEN", "TELEGRAM_TOKEN", "TOKEN"):
+        val = os.getenv(key, "").strip()
+        if val:
+            return val
+    return ""
+
+
+@dataclass(frozen=True)
+class Config:
+    telegram_token: str = _get_bot_token()
+    admin_id: int = _env_int("ADMIN_ID", 6484073364)
+    db_path: str = os.getenv("DB_PATH", "adonis_bot.db")
+    log_level: str = os.getenv("LOG_LEVEL", "INFO").upper()
+    dm_flood_seconds: float = _env_float("DM_FLOOD_SECONDS", 2.0)
+    group_cmd_flood_seconds: float = _env_float("GROUP_FLOOD_SECONDS", 1.5)
+    moderation_min_gap_seconds: float = 0.5
+    admin_cache_ttl_seconds: int = 300
     bot_admin_cache_ttl_seconds: int = 60
     backup_interval_seconds: int = _env_int("BACKUP_INTERVAL_SECONDS", 86400)
     captcha_timeout_seconds: int = _env_int("CAPTCHA_TIMEOUT_SECONDS", 120)
     max_warns: int = 3
-# ... existing code ...
+
+
+CFG = Config()
+
+logger = logging.getLogger("adonis")
+logger.setLevel(getattr(logging, CFG.log_level, logging.INFO))
+_formatter = logging.Formatter("%(asctime)s - [%(levelname)s] - %(name)s - %(message)s")
+_console_handler = logging.StreamHandler()
+_console_handler.setFormatter(_formatter)
+logger.addHandler(_console_handler)
+_file_handler = logging.handlers.RotatingFileHandler(
+    "adonis_bot.log", maxBytes=5_000_000, backupCount=3, encoding="utf-8"
+)
+_file_handler.setFormatter(_formatter)
+logger.addHandler(_file_handler)
+
+if not CFG.telegram_token:
+    logger.critical("Не задан токен бота! Укажите BOT_TOKEN в переменных окружения Bothost.")
+    raise SystemExit(1)
+
+bot = Bot(token=CFG.telegram_token)
+dp = Dispatcher()
+
+bot_id: int = 0
+bot_username: str = ""
+
+admin_status_cache: TTLCache[Tuple[int, int], bool] = TTLCache(
+    maxsize=20_000, ttl=CFG.admin_cache_ttl_seconds
+)
+bot_admin_cache: TTLCache[int, bool] = TTLCache(
+    maxsize=5_000, ttl=CFG.bot_admin_cache_ttl_seconds
+)
+
+_db_lock = asyncio.Lock()
+_moderation_gate = asyncio.Lock()
 _last_moderation_call = 0.0
 _bg_tasks: Set[asyncio.Task[Any]] = set()
 _awaiting_db_restore = False
@@ -38,10 +123,51 @@ _whitelist_cache: Dict[int, Set[str]] = {}
 _stopwords_cache: Dict[int, Set[str]] = {}
 _synced_chats: Set[int] = set()
 
-LINK_PATTERN = re.compile(r"(https?://[^\s]+|(?:t\.me|telegram\.me|wa\.me|bit\.ly|clck\.ru)/[^\s]+)", re.IGNORECASE)
+LINK_PATTERN = re.compile(
+    r"(https?://[^\s]+|(?:t\.me|telegram\.me|wa\.me|bit\.ly|clck\.ru)/[^\s]+)",
+    re.IGNORECASE,
+)
 MENTION_PATTERN = re.compile(r"@[a-zA-Z0-9_]{5,}")
 _WORD_TOKEN_PATTERN = re.compile(r"[A-Za-zА-Яа-яЁё0-9]+")
-# ... existing code ...
+
+_CONTACT_PATTERNS = [
+    re.compile(r"пишит[еа]\s+в\s+личк", re.IGNORECASE),
+    re.compile(r"пишит[еа]\s+в\s+л\.?с\b", re.IGNORECASE),
+    re.compile(r"в\s+личные\s+сообщени", re.IGNORECASE),
+    re.compile(r"стучит[еа]\s+в\s+л\.?с\b", re.IGNORECASE),
+    re.compile(r"связ[ьи]\s+в\s+л\.?с\b", re.IGNORECASE),
+    re.compile(r"подробност[ия]\s+в\s+л\.?с\b", re.IGNORECASE),
+    re.compile(r"по\s+поводу\s+(заказа|покупки|работы)", re.IGNORECASE),
+    re.compile(r"\+\s*в\s+л\.?с\b", re.IGNORECASE),
+]
+
+_OFFER_PATTERNS = [
+    re.compile(r"\b(продам|продаю|продажа|распродажа)\b", re.IGNORECASE),
+    re.compile(r"\b(прайс|прайс-лист|каталог)\b", re.IGNORECASE),
+    re.compile(r"\b(подпишись|подписывайтесь|залетай\s+в\s+канал|наш\s+канал)\b", re.IGNORECASE),
+    re.compile(r"\b(накрутк|раскрутк|продвижени|рекламн[а-я]+\s+услуг)\b", re.IGNORECASE),
+    re.compile(r"\b(сигнал[ыа]|крипт[ао]|арбитраж|темк[аи]|схем[аы]\s+заработка)\b", re.IGNORECASE),
+    re.compile(r"\b(скидк[аи]\s+\d+%|промокод)\b", re.IGNORECASE),
+    re.compile(r"\b(выполн[юя]\s+на\s+заказ|принимаю\s+заказы|оформ[ию]\s+заказ)\b", re.IGNORECASE),
+]
+
+_JOB_SCAM_PATTERNS = [
+    re.compile(r"доход\s*(от|:)\s*\d", re.IGNORECASE),
+    re.compile(r"\d+\s*[-–—]\s*\d+\s*[\$₽€]", re.IGNORECASE),
+    re.compile(r"от\s+\d+\s*[\$₽€]\s*(в\s+день|в\s+час|ежедневно)", re.IGNORECASE),
+    re.compile(r"на\s+руки", re.IGNORECASE),
+    re.compile(r"(ищем|нужны|требуются)\s+люд", re.IGNORECASE),
+    re.compile(r"без\s+(опыта|вложений|знани)", re.IGNORECASE),
+    re.compile(r"не\s+пыльн", re.IGNORECASE),
+    re.compile(r"всему\s+(научу|обучим|обучат|обучу)", re.IGNORECASE),
+    re.compile(r"за\s+пару\s+час", re.IGNORECASE),
+    re.compile(r"подработк[ауи]?\s+(удалённо|удаленно|онлайн|на\s+дому|от\s+\d)", re.IGNORECASE),
+    re.compile(r"ежедневн(ые|ая)\s+выплат", re.IGNORECASE),
+    re.compile(r"удалённ(ая|ый)\s+(работа|заработок)", re.IGNORECASE),
+]
+
+_DURATION_PATTERN = re.compile(r"^(\d+)\s*([smhdсмчд]?)$", re.IGNORECASE)
+
 _TEXT_CMD_PATTERN = re.compile(
     r"^(бан|ban|кик|kick|мут|mute|размут|анмут|unmute|варн|пред|warn|анварн|unwarn|разбан|анбан|unban|репорт|жалоба|инфо|профиль|стата|info)(?:\s+(.*))?$",
     re.IGNORECASE,
@@ -115,7 +241,164 @@ def _init_db_sync() -> None:
         conn.commit()
     finally:
         conn.close()
-# ... existing code ...
+
+
+async def init_db() -> None:
+    async with _db_lock:
+        await asyncio.to_thread(_init_db_sync)
+
+
+def _add_warn_sync(chat_id: int, user_id: int) -> int:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(CFG.db_path)
+    try:
+        row = conn.execute(
+            "SELECT count FROM warns WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        ).fetchone()
+        new_count = (row[0] if row else 0) + 1
+        conn.execute(
+            """
+            INSERT INTO warns (chat_id, user_id, count, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                count = excluded.count,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, user_id, new_count, now_str),
+        )
+        conn.commit()
+        return new_count
+    finally:
+        conn.close()
+
+
+async def db_add_warn(chat_id: int, user_id: int) -> int:
+    async with _db_lock:
+        return await asyncio.to_thread(_add_warn_sync, chat_id, user_id)
+
+
+def _set_warns_sync(chat_id: int, user_id: int, count: int) -> int:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    safe_count = max(0, count)
+    conn = sqlite3.connect(CFG.db_path)
+    try:
+        if safe_count == 0:
+            conn.execute(
+                "DELETE FROM warns WHERE chat_id = ? AND user_id = ?",
+                (chat_id, user_id),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO warns (chat_id, user_id, count, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    count = excluded.count,
+                    updated_at = excluded.updated_at
+                """,
+                (chat_id, user_id, safe_count, now_str),
+            )
+        conn.commit()
+        return safe_count
+    finally:
+        conn.close()
+
+
+async def db_set_warns(chat_id: int, user_id: int, count: int) -> int:
+    async with _db_lock:
+        return await asyncio.to_thread(_set_warns_sync, chat_id, user_id, count)
+
+
+def _get_warns_sync(chat_id: int, user_id: int) -> int:
+    conn = sqlite3.connect(CFG.db_path)
+    try:
+        row = conn.execute(
+            "SELECT count FROM warns WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        ).fetchone()
+        return row[0] if row else 0
+    finally:
+        conn.close()
+
+
+async def db_get_warns(chat_id: int, user_id: int) -> int:
+    async with _db_lock:
+        return await asyncio.to_thread(_get_warns_sync, chat_id, user_id)
+
+
+def _log_ban_sync(user_name: str, user_id: int, chat_id: int, chat_title: str, reason: str) -> None:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = sqlite3.connect(CFG.db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO bans (banned_at, user_name, user_id, chat_id, chat_title, reason)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (now_str, user_name, user_id, chat_id, chat_title, reason),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def db_log_ban(user, chat, reason: str) -> None:
+    async with _db_lock:
+        try:
+            await asyncio.to_thread(
+                _log_ban_sync,
+                user.full_name,
+                user.id,
+                chat.id,
+                chat.title or "Без названия",
+                reason,
+            )
+        except Exception as e:
+            logger.error(f"Failed to write ban to DB: {e}")
+
+
+def _get_last_bans_sync(chat_id: Optional[int], limit: int) -> List[Dict[str, Any]]:
+    conn = sqlite3.connect(CFG.db_path)
+    try:
+        if chat_id is not None:
+            rows = conn.execute(
+                """
+                SELECT banned_at, user_name, user_id, chat_id, chat_title, reason
+                FROM bans
+                WHERE chat_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (chat_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT banned_at, user_name, user_id, chat_id, chat_title, reason
+                FROM bans
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        result = [
+            {
+                "date": r[0],
+                "name": r[1],
+                "user_id": r[2],
+                "chat_id": r[3],
+                "chat_title": r[4],
+                "reason": r[5],
+            }
+            for r in rows
+        ]
+        result.reverse()
+        return result
+    finally:
+        conn.close()
+
+
 async def db_get_last_bans(chat_id: Optional[int], limit: int = 10) -> List[Dict[str, Any]]:
     async with _db_lock:
         return await asyncio.to_thread(_get_last_bans_sync, chat_id, limit)
@@ -332,7 +615,23 @@ def _get_db_stats_sync() -> Tuple[int, int, int, int]:
 async def db_get_stats() -> Tuple[int, int, int, int]:
     async with _db_lock:
         return await asyncio.to_thread(_get_db_stats_sync)
-# ... existing code ...
+
+
+def _create_backup_file_sync(dest_path: str) -> None:
+    src = sqlite3.connect(CFG.db_path)
+    dst = sqlite3.connect(dest_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+async def db_create_backup_file(dest_path: str) -> None:
+    async with _db_lock:
+        await asyncio.to_thread(_create_backup_file_sync, dest_path)
+
+
 def _validate_and_restore_sync(tmp_path: str) -> Tuple[int, int, int]:
     conn = sqlite3.connect(tmp_path)
     try:
@@ -370,7 +669,23 @@ async def db_restore_from_file(tmp_path: str) -> Tuple[int, int, int]:
     _whitelist_cache.clear()
     _stopwords_cache.clear()
     return result
-# ... existing code ...
+
+
+def _db_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📦 Скачать бэкап БД", callback_data="db:backup")],
+            [InlineKeyboardButton(text="📥 Восстановить БД", callback_data="db:restore")],
+        ]
+    )
+
+
+async def send_db_backup(chat_id: int, is_auto: bool = False) -> bool:
+    if not chat_id:
+        return False
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    fd, tmp_path = tempfile.mkstemp(prefix=f"adonis_backup_{timestamp}_", suffix=".db")
+    os.close(fd)
     try:
         await db_create_backup_file(tmp_path)
         warns_count, bans_count, users_count, size_bytes = await db_get_stats()
@@ -385,11 +700,66 @@ async def db_restore_from_file(tmp_path: str) -> Tuple[int, int, int]:
             f"💾 Размер: ~{size_kb} КБ"
         )
         doc = FSInputFile(tmp_path, filename=f"adonis_backup_{timestamp}.db")
-# ... existing code ...
+        await bot.send_document(chat_id=chat_id, document=doc, caption=caption, parse_mode=ParseMode.HTML)
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send DB backup: {e}")
+        return False
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+async def periodic_backup_loop() -> None:
+    interval = max(300, CFG.backup_interval_seconds)
+    while True:
+        await asyncio.sleep(interval)
+        if CFG.admin_id:
+            await send_db_backup(CFG.admin_id, is_auto=True)
+
+
 def _extract_command_args(message: Message) -> str:
     text = (message.text or "").strip()
     parts = text.split(maxsplit=1)
     return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _parse_mute_args(args: str) -> Tuple[Optional[timedelta], str, str]:
+    tokens = args.split()
+    if not tokens:
+        return timedelta(hours=1), "1 ч.", ""
+
+    first = tokens[0].strip().lower()
+    if first in {"0", "навсегда", "forever", "perm"}:
+        return None, "навсегда", " ".join(tokens[1:]).strip()
+
+    match = _DURATION_PATTERN.match(first)
+    if not match:
+        return timedelta(hours=1), "1 ч.", args.strip()
+
+    amount = int(match.group(1))
+    unit = (match.group(2) or "m").lower()
+    if amount <= 0:
+        return None, "навсегда", " ".join(tokens[1:]).strip()
+
+    if unit in {"s", "с"}:
+        delta = timedelta(seconds=amount)
+        label = f"{amount} сек."
+    elif unit in {"h", "ч"}:
+        delta = timedelta(hours=amount)
+        label = f"{amount} ч."
+    elif unit in {"d", "д"}:
+        delta = timedelta(days=amount)
+        label = f"{amount} дн."
+    else:
+        delta = timedelta(minutes=amount)
+        label = f"{amount} мин."
+
+    reason = " ".join(tokens[1:]).strip()
+    return delta, label, reason
 
 
 def _normalize_url_entry(raw: str) -> str:
@@ -527,7 +897,65 @@ def _detect_spam(
         return "warn", "Похоже на коммерческую рекламу или объявление"
 
     return None, None
-# ... existing code ...
+
+
+async def _throttled_moderation_call(coro_factory: Callable[[], Awaitable[Any]]) -> Any:
+    global _last_moderation_call
+    async with _moderation_gate:
+        now = asyncio.get_running_loop().time()
+        wait = CFG.moderation_min_gap_seconds - (now - _last_moderation_call)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            result = await coro_factory()
+        except TelegramRetryAfter as e:
+            logger.warning(f"Telegram flood control hit, sleeping {e.retry_after}s")
+            await asyncio.sleep(e.retry_after + 0.5)
+            result = await coro_factory()
+        finally:
+            _last_moderation_call = asyncio.get_running_loop().time()
+        return result
+
+
+async def is_user_admin(chat_id: int, user_id: int) -> Optional[bool]:
+    cache_key = (chat_id, user_id)
+    cached = admin_status_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        result = member.status in {"creator", "administrator"}
+        admin_status_cache[cache_key] = result
+        return result
+    except Exception as e:
+        logger.warning(f"Admin check failed: {e}")
+        return None
+
+
+async def is_admin(message: Message) -> Optional[bool]:
+    if not message or message.chat.type == ChatType.PRIVATE:
+        return False
+    if message.sender_chat and message.sender_chat.id == message.chat.id:
+        return True
+    if not message.from_user:
+        return False
+    return await is_user_admin(message.chat.id, message.from_user.id)
+
+
+async def is_bot_admin(chat_id: int) -> bool:
+    cached = bot_admin_cache.get(chat_id)
+    if cached is not None:
+        return cached
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=bot_id)
+        result = member.status == "administrator"
+        bot_admin_cache[chat_id] = result
+        return result
+    except Exception as e:
+        logger.warning(f"Bot admin check failed: {e}")
+        return False
+
+
 def schedule_delete(message: Optional[Message], delay: int = 15) -> None:
     if not message:
         return
@@ -542,6 +970,62 @@ def schedule_delete(message: Optional[Message], delay: int = 15) -> None:
     task = asyncio.create_task(_delete())
     _bg_tasks.add(task)
     task.add_done_callback(_bg_tasks.discard)
+
+
+async def send_safe_message(
+    message: Message,
+    text: str,
+    reply_to_id: Optional[int] = None,
+    parse_mode: Optional[ParseMode] = ParseMode.HTML,
+) -> Optional[Message]:
+    try:
+        if reply_to_id:
+            return await bot.send_message(
+                chat_id=message.chat.id,
+                text=text,
+                reply_to_message_id=reply_to_id,
+                parse_mode=parse_mode,
+            )
+        return await message.reply(text, parse_mode=parse_mode)
+    except TelegramBadRequest:
+        try:
+            if reply_to_id:
+                return await bot.send_message(
+                    chat_id=message.chat.id,
+                    text=text,
+                    reply_to_message_id=reply_to_id,
+                    parse_mode=None,
+                )
+            return await message.reply(text, parse_mode=None)
+        except Exception:
+            try:
+                return await message.answer(text, parse_mode=None)
+            except Exception as e:
+                logger.error(f"Could not send message: {e}")
+                return None
+    except TelegramForbiddenError:
+        logger.info("Bot was blocked/kicked, skipping send.")
+        return None
+
+
+async def notify_admin_about_ban(chat, target, reason: str = "Нарушение правил") -> None:
+    await db_log_ban(target, chat, reason)
+    if not CFG.admin_id:
+        return
+    try:
+        chat_title = html.escape(chat.title or "Без названия")
+        chat_link = f"https://t.me/{chat.username}" if chat.username else f"чате «{chat_title}»"
+        user_mention = target.mention_html()
+        safe_reason = html.escape(reason)
+        text = (
+            f"🚨 <b>Новый бан в чате!</b>\n\n"
+            f"👤 Пользователь: {user_mention} (<code>{target.id}</code>)\n"
+            f"🔗 Чат: {chat_link}\n"
+            f"📌 Причина: {safe_reason}"
+        )
+        await bot.send_message(chat_id=CFG.admin_id, text=text, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        logger.error(f"Could not DM admin ban report: {e}")
 
 
 async def _get_unmute_permissions(chat_id: int) -> ChatPermissions:
@@ -585,7 +1069,171 @@ async def _sync_chat_admins(chat_id: int) -> None:
                 await db_upsert_user(chat_id, admin.user, msg_inc=0, words_inc=0)
     except Exception as e:
         logger.warning(f"Failed to sync chat admins for {chat_id}: {e}")
-# ... existing code ...
+
+
+async def _do_ban(message: Message, reason_arg: str = "") -> None:
+    if not await is_admin(message):
+        await message.answer("❌ Только для администраторов.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.answer("⚠️ Ответьте на сообщение нарушителя.")
+        return
+    target = message.reply_to_message.from_user
+    if target.id == bot_id:
+        await message.answer("❌ Бот не может забанить самого себя!")
+        return
+    if await is_user_admin(message.chat.id, target.id):
+        await message.answer("❌ Нельзя забанить администратора!")
+        return
+    if not await is_bot_admin(message.chat.id):
+        await message.answer("❌ Бот не является администратором!")
+        return
+    actor_name = message.from_user.full_name if message.from_user else "Администратор"
+    actor_mention = message.from_user.mention_html() if message.from_user else "Администратор"
+    reason = reason_arg.strip() if reason_arg.strip() else f"Бан по команде от {actor_name}"
+    try:
+        await _throttled_moderation_call(
+            lambda: bot.ban_chat_member(chat_id=message.chat.id, user_id=target.id, revoke_messages=True)
+        )
+        await db_set_warns(message.chat.id, target.id, 0)
+        try:
+            await message.reply_to_message.delete()
+        except Exception:
+            pass
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        await notify_admin_about_ban(message.chat, target, reason=reason)
+        reason_line = f"\n📌 Причина: {html.escape(reason_arg.strip())}" if reason_arg.strip() else ""
+        msg = await message.answer(
+            f"🚫 Админ {actor_mention} забанил {target.mention_html()}.{reason_line}",
+            parse_mode=ParseMode.HTML,
+        )
+        schedule_delete(msg, 15)
+    except Exception as e:
+        logger.error(f"Ban command failed: {e}")
+        await message.answer(f"❌ Ошибка бана: {e}")
+
+
+async def _do_unban(message: Message, args: str = "") -> None:
+    if not await is_admin(message):
+        await message.answer("❌ Только для администраторов.")
+        return
+    if not await is_bot_admin(message.chat.id):
+        await message.answer("❌ Бот не является администратором!")
+        return
+    target_id: Optional[int] = None
+    target_label = ""
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target = message.reply_to_message.from_user
+        target_id = target.id
+        target_label = target.mention_html()
+    elif args.strip().lstrip("-").isdigit():
+        target_id = int(args.strip())
+        target_label = f"<code>{target_id}</code>"
+    else:
+        await message.answer("⚠️ Ответьте на сообщение пользователя или укажите его ID: <code>/unban 123456789</code>", parse_mode=ParseMode.HTML)
+        return
+    try:
+        await _throttled_moderation_call(
+            lambda: bot.unban_chat_member(chat_id=message.chat.id, user_id=target_id, only_if_banned=True)
+        )
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        msg = await message.answer(f"✅ Пользователь {target_label} разбанен.", parse_mode=ParseMode.HTML)
+        schedule_delete(msg, 15)
+    except Exception as e:
+        logger.error(f"Unban command failed: {e}")
+        await message.answer(f"❌ Ошибка разбана: {e}")
+
+
+async def _do_kick(message: Message, reason_arg: str = "") -> None:
+    if not await is_admin(message):
+        await message.answer("❌ Только для администраторов.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.answer("⚠️ Ответьте на сообщение.")
+        return
+    target = message.reply_to_message.from_user
+    if target.id == bot_id:
+        await message.answer("❌ Нельзя кикнуть бота!")
+        return
+    if await is_user_admin(message.chat.id, target.id):
+        await message.answer("❌ Нельзя кикнуть администратора!")
+        return
+    if not await is_bot_admin(message.chat.id):
+        await message.answer("❌ Бот не является администратором!")
+        return
+    try:
+        await _throttled_moderation_call(lambda: bot.ban_chat_member(chat_id=message.chat.id, user_id=target.id))
+        await bot.unban_chat_member(chat_id=message.chat.id, user_id=target.id)
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        reason_line = f"\n📌 Причина: {html.escape(reason_arg.strip())}" if reason_arg.strip() else ""
+        msg = await message.answer(f"👞 {target.mention_html()} кикнут.{reason_line}", parse_mode=ParseMode.HTML)
+        schedule_delete(msg, 15)
+    except Exception as e:
+        logger.error(f"Kick command failed: {e}")
+        await message.answer(f"❌ Ошибка кика: {e}")
+
+
+async def _do_mute(message: Message, args: str = "") -> None:
+    if not await is_admin(message):
+        await message.answer("❌ Только для администраторов.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.answer("⚠️ Ответьте на сообщение.")
+        return
+    target = message.reply_to_message.from_user
+    if target.id == bot_id:
+        await message.answer("❌ Нельзя замутить бота!")
+        return
+    if await is_user_admin(message.chat.id, target.id):
+        await message.answer("❌ Нельзя замутить администратора!")
+        return
+    if not await is_bot_admin(message.chat.id):
+        await message.answer("❌ Бот не является администратором!")
+        return
+    delta, duration_label, reason = _parse_mute_args(args)
+    until_date = datetime.now(timezone.utc) + delta if delta else None
+    try:
+        permissions = ChatPermissions(can_send_messages=False)
+        await _throttled_moderation_call(
+            lambda: bot.restrict_chat_member(
+                chat_id=message.chat.id,
+                user_id=target.id,
+                permissions=permissions,
+                until_date=until_date,
+            )
+        )
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        reason_line = f"\n📌 Причина: {html.escape(reason)}" if reason else ""
+        msg = await message.answer(
+            f"🔇 {target.mention_html()} заглушен ({html.escape(duration_label)}).{reason_line}",
+            parse_mode=ParseMode.HTML,
+        )
+        schedule_delete(msg, 15)
+    except Exception as e:
+        logger.error(f"Mute command failed: {e}")
+        await message.answer(f"❌ Ошибка мута: {e}")
+
+
+async def _do_unmute(message: Message) -> None:
+    if not await is_admin(message):
+        await message.answer("❌ Только для администраторов.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.answer("⚠️ Ответьте на сообщение.")
+        return
+    target = message.reply_to_message.from_user
     if not await is_bot_admin(message.chat.id):
         await message.answer("❌ Бот не является администратором!")
         return
@@ -603,7 +1251,112 @@ async def _sync_chat_admins(chat_id: int) -> None:
     except Exception as e:
         logger.error(f"Unmute command failed: {e}")
         await message.answer(f"❌ Ошибка снятия мута: {e}")
-# ... existing code ...
+
+
+async def _do_warn(message: Message, reason_arg: str = "") -> None:
+    if not await is_admin(message):
+        await message.answer("❌ Только для администраторов.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.answer("⚠️ Ответьте на сообщение.")
+        return
+    target = message.reply_to_message.from_user
+    if target.id == bot_id:
+        await message.answer("❌ Нельзя выдать варн боту!")
+        return
+    if await is_user_admin(message.chat.id, target.id):
+        await message.answer("❌ Нельзя выдать варн администратору.")
+        return
+    if not await is_bot_admin(message.chat.id):
+        await message.answer("❌ Бот не является администратором!")
+        return
+    current_warns = await db_add_warn(message.chat.id, target.id)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    reason_text = reason_arg.strip()
+    if current_warns >= CFG.max_warns:
+        try:
+            await _throttled_moderation_call(
+                lambda: bot.ban_chat_member(chat_id=message.chat.id, user_id=target.id, revoke_messages=True)
+            )
+            await db_set_warns(message.chat.id, target.id, 0)
+            ban_reason = (
+                f"Накоплено {CFG.max_warns} варна ({reason_text})"
+                if reason_text
+                else f"Накоплено {CFG.max_warns} предупреждения (варна)"
+            )
+            await notify_admin_about_ban(message.chat, target, reason=ban_reason)
+            msg = await message.answer(
+                f"🚫 {target.mention_html()} получил {CFG.max_warns} варна и забанен!",
+                parse_mode=ParseMode.HTML,
+            )
+            schedule_delete(msg, 20)
+        except Exception as e:
+            logger.error(f"Warn-triggered ban failed: {e}")
+            await message.answer(f"❌ Не удалось забанить: {e}")
+    else:
+        reason_line = f"\n📌 Причина: {html.escape(reason_text)}" if reason_text else ""
+        msg = await message.answer(
+            f"⚠️ {target.mention_html()} получил варн! [{current_warns}/{CFG.max_warns}]{reason_line}",
+            parse_mode=ParseMode.HTML,
+        )
+        schedule_delete(msg, 15)
+
+
+async def _do_unwarn(message: Message, args: str = "") -> None:
+    if not await is_admin(message):
+        await message.answer("❌ Только для администраторов.")
+        return
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.answer("⚠️ Ответьте на сообщение.")
+        return
+    target = message.reply_to_message.from_user
+    current = await db_get_warns(message.chat.id, target.id)
+    if current <= 0:
+        msg = await message.answer(f"ℹ️ У {target.mention_html()} нет предупреждений.", parse_mode=ParseMode.HTML)
+        schedule_delete(msg, 10)
+        return
+    reset_all = args.strip().lower() in {"all", "все", "всё"}
+    new_count = await db_set_warns(message.chat.id, target.id, 0 if reset_all else current - 1)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    msg = await message.answer(
+        f"✅ С {target.mention_html()} снято предупреждение. Осталось: [{new_count}/{CFG.max_warns}]",
+        parse_mode=ParseMode.HTML,
+    )
+    schedule_delete(msg, 15)
+
+
+async def _do_report(message: Message) -> None:
+    if not message.reply_to_message or not message.reply_to_message.from_user:
+        await message.answer("⚠️ Ответьте на сообщение нарушителя.")
+        return
+    try:
+        admins = await bot.get_chat_administrators(message.chat.id)
+        admin_mentions = [f"<a href='tg://user?id={a.user.id}'>👑</a>" for a in admins if not a.user.is_bot]
+        if not admin_mentions:
+            await message.answer("❌ В чате нет администраторов.")
+            return
+        raw_chat_id = str(message.chat.id)
+        clean_chat_id = raw_chat_id[4:] if raw_chat_id.startswith("-100") else raw_chat_id.lstrip("-")
+        msg_id = message.reply_to_message.message_id
+        msg_link = f"https://t.me/c/{clean_chat_id}/{msg_id}"
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        reporter = message.from_user.mention_html() if message.from_user else "Участник"
+        report_text = (
+            f"🔔 <b>Жалоба!</b>\n"
+            f"🗣 От: {reporter}\n"
+            f"👤 Нарушитель: {message.reply_to_message.from_user.mention_html()}\n"
+            f"🔗 <a href='{msg_link}'>Перейти к сообщению</a>\n\n"
+            f"Админы: {' '.join(admin_mentions)}"
+        )
         await message.answer(report_text, parse_mode=ParseMode.HTML)
     except Exception as e:
         logger.error(f"Report command failed: {e}")
@@ -685,7 +1438,64 @@ class UserTrackingMiddleware(BaseMiddleware):
 
 
 class AntiFloodMiddleware(BaseMiddleware):
-# ... existing code ...
+    def __init__(self, dm_limit: float = 2.0, group_cmd_limit: float = 1.5) -> None:
+        super().__init__()
+        self.dm_limit = TTLCache(maxsize=10_000, ttl=dm_limit)
+        self.group_cmd_limit = TTLCache(maxsize=20_000, ttl=group_cmd_limit)
+        self.warned = TTLCache(maxsize=10_000, ttl=5)
+
+    async def __call__(
+        self,
+        handler: Callable[[Message, Dict[str, Any]], Awaitable[Any]],
+        event: Message,
+        data: Dict[str, Any],
+    ) -> Any:
+        if not event.from_user:
+            return await handler(event, data)
+        is_private = event.chat.type == ChatType.PRIVATE
+        raw_text = (event.text or "").strip()
+        if not is_private and not raw_text.startswith("/"):
+            return await handler(event, data)
+        bucket = self.dm_limit if is_private else self.group_cmd_limit
+        key = event.from_user.id if is_private else (event.chat.id, event.from_user.id)
+        if key in bucket:
+            if key not in self.warned:
+                self.warned[key] = True
+                if is_private:
+                    await event.answer("⚠️ Не флуди! Подожди пару секунд.")
+            return
+        bucket[key] = True
+        return await handler(event, data)
+
+
+@dp.message(Command("start"))
+async def start_cmd(message: Message) -> None:
+    await message.answer(
+        "👋 <b>Привет! Я Adonis — чат-менеджер.</b>\n\n"
+        "🛡 Добавь меня в группу и выдай права администратора: я защищу чат от спама, ссылок, "
+        "пересылок из каналов и помогу с модерацией.\n\n"
+        "Список команд: /help",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@dp.message(Command("help"))
+async def help_cmd(message: Message) -> None:
+    is_owner_dm = (
+        message.chat.type == ChatType.PRIVATE
+        and bool(message.from_user)
+        and message.from_user.id == CFG.admin_id
+    )
+    owner_block = (
+        "\n\n<b>База данных (только владелец в ЛС):</b>\n"
+        "/db — панель бэкапа и восстановления БД\n"
+        "/backup — сразу скачать резервную копию БД\n"
+        "/restore — загрузить файл .db для восстановления"
+        if is_owner_dm
+        else ""
+    )
+    await message.answer(
+        "📖 <b>Команды Adonis:</b>\n\n"
         "<b>Модерация (админы, работают и со слэшем, и словом в ответ):</b>\n"
         "/ban или <code>бан [причина]</code> — забанить\n"
         "/unban или <code>разбан [ID]</code> — разбанить\n"
@@ -726,7 +1536,82 @@ async def cmd_db_panel(message: Message) -> None:
         f"🕒 Автобэкап: каждые {round(CFG.backup_interval_seconds / 3600)} ч."
     )
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=_db_panel_keyboard())
-# ... existing code ...
+
+
+@dp.message(Command("backup"), F.chat.type == ChatType.PRIVATE)
+async def cmd_db_backup(message: Message) -> None:
+    if not message.from_user or message.from_user.id != CFG.admin_id:
+        await message.answer("❌ Команда доступна только владельцу бота.")
+        return
+    ok = await send_db_backup(message.chat.id, is_auto=False)
+    if not ok:
+        await message.answer("❌ Не удалось создать резервную копию базы данных.")
+
+
+@dp.message(Command("restore"), F.chat.type == ChatType.PRIVATE)
+async def cmd_db_restore(message: Message) -> None:
+    global _awaiting_db_restore
+    if not message.from_user or message.from_user.id != CFG.admin_id:
+        await message.answer("❌ Команда доступна только владельцу бота.")
+        return
+    _awaiting_db_restore = True
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="db:cancel_restore")]]
+    )
+    await message.answer(
+        "📥 <b>Восстановление базы данных</b>\n\n"
+        "Отправь сюда файл бэкапа (<code>.db</code>), и я заменю текущую базу.\n"
+        "Старая база на всякий случай сохранится рядом как <code>.prev.bak</code>.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+@dp.callback_query(F.data.startswith("db:"))
+async def cb_db_actions(callback: CallbackQuery) -> None:
+    global _awaiting_db_restore
+    if not callback.from_user or callback.from_user.id != CFG.admin_id:
+        await callback.answer("❌ Доступно только владельцу бота.", show_alert=True)
+        return
+    action = (callback.data or "").split(":", 1)[1]
+    if action == "backup":
+        await callback.answer("Готовлю бэкап...")
+        if callback.message:
+            ok = await send_db_backup(callback.message.chat.id, is_auto=False)
+            if not ok:
+                await callback.message.answer("❌ Не удалось создать резервную копию.")
+    elif action == "restore":
+        _awaiting_db_restore = True
+        await callback.answer()
+        if callback.message:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="db:cancel_restore")]]
+            )
+            await callback.message.answer(
+                "📥 Отправь сюда файл базы данных (<code>.db</code>), чтобы восстановить её.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+    elif action == "cancel_restore":
+        _awaiting_db_restore = False
+        await callback.answer("Отменено.")
+        if callback.message:
+            await callback.message.answer("✅ Восстановление базы данных отменено.", reply_markup=_db_panel_keyboard())
+
+
+@dp.message(F.chat.type == ChatType.PRIVATE, F.document)
+async def handle_db_restore_upload(message: Message) -> None:
+    global _awaiting_db_restore
+    if not _awaiting_db_restore or not message.from_user or message.from_user.id != CFG.admin_id:
+        return
+    doc = message.document
+    if not doc:
+        return
+    if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+        await message.answer("❌ Файл слишком большой (максимум 20 МБ).")
+        return
+    fd, tmp_path = tempfile.mkstemp(prefix="adonis_restore_", suffix=".db")
+    os.close(fd)
     try:
         await bot.download(doc, destination=tmp_path)
         warns_count, bans_count, users_count = await db_restore_from_file(tmp_path)
@@ -740,7 +1625,20 @@ async def cmd_db_panel(message: Message) -> None:
             reply_markup=_db_panel_keyboard(),
         )
     except Exception as e:
-# ... existing code ...
+        logger.error(f"DB restore failed: {e}")
+        await message.answer(
+            f"❌ Ошибка восстановления БД: <code>{html.escape(str(e))}</code>\n"
+            "Попробуй отправить корректный <code>.db</code> файл или нажми «Отмена».",
+            parse_mode=ParseMode.HTML,
+        )
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 async def _captcha_timeout(chat_id: int, user_id: int, msg_id: int) -> None:
     key = (chat_id, user_id)
     try:
@@ -872,7 +1770,75 @@ async def clean_leave(message: Message) -> None:
         await message.delete()
     except Exception:
         pass
-# ... existing code ...
+
+
+@dp.message(Command("ban"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def cmd_ban(message: Message) -> None:
+    await _do_ban(message, _extract_command_args(message))
+
+
+@dp.message(Command("unban"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def cmd_unban(message: Message) -> None:
+    await _do_unban(message, _extract_command_args(message))
+
+
+@dp.message(Command("bans"))
+async def cmd_show_bans(message: Message) -> None:
+    is_owner = bool(message.from_user) and message.from_user.id == CFG.admin_id
+    if not (is_owner or await is_admin(message)):
+        await message.answer("❌ Только для администраторов.")
+        return
+    try:
+        chat_filter = None if message.chat.type == ChatType.PRIVATE else message.chat.id
+        last_bans = await db_get_last_bans(chat_filter, limit=10)
+        if not last_bans:
+            await message.answer("📋 Банов пока не было.")
+            return
+        lines = ["📋 <b>Последние 10 банов:</b>\n"]
+        for row in last_bans:
+            date_str = html.escape(str(row["date"]))
+            name_str = html.escape(str(row["name"]))
+            user_id_str = html.escape(str(row["user_id"]))
+            reason_str = html.escape(str(row["reason"]))
+            chat_line = (
+                f"\n💬 Чат: {html.escape(str(row['chat_title']))}"
+                if message.chat.type == ChatType.PRIVATE
+                else ""
+            )
+            lines.append(
+                f"📅 {date_str}\n👤 {name_str} (<code>{user_id_str}</code>){chat_line}\n📌 {reason_str}\n"
+            )
+        await send_safe_message(message, "\n".join(lines), parse_mode=ParseMode.HTML)
+    except Exception as e:
+        logger.error(f"Failed to read ban log: {e}")
+        await message.answer(f"❌ Ошибка чтения логов: {e}")
+
+
+@dp.message(Command("kick"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def cmd_kick(message: Message) -> None:
+    await _do_kick(message, _extract_command_args(message))
+
+
+@dp.message(Command("mute"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def cmd_mute(message: Message) -> None:
+    await _do_mute(message, _extract_command_args(message))
+
+
+@dp.message(Command("unmute"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def cmd_unmute(message: Message) -> None:
+    await _do_unmute(message)
+
+
+@dp.message(Command("warn"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def cmd_warn(message: Message) -> None:
+    await _do_warn(message, _extract_command_args(message))
+
+
+@dp.message(Command("unwarn"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def cmd_unwarn(message: Message) -> None:
+    await _do_unwarn(message, _extract_command_args(message))
+
+
 @dp.message(Command("report"), F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
 async def cmd_report(message: Message) -> None:
     await _do_report(message)
@@ -979,7 +1945,16 @@ async def cmd_show_stopwords(message: Message) -> None:
     lines = ["📋 <b>Стоп-слова чата (удаление + варн):</b>\n"]
     lines.extend(f"• <code>{html.escape(w)}</code>" for w in words)
     await send_safe_message(message, "\n".join(lines), parse_mode=ParseMode.HTML)
-# ... existing code ...
+
+
+async def _handle_text_command(message: Message) -> bool:
+    raw = (message.text or "").strip()
+    if not raw or raw.startswith("/"):
+        return False
+    match = _TEXT_CMD_PATTERN.match(raw)
+    if not match:
+        return False
+
     cmd = match.group(1).lower()
     args = (match.group(2) or "").strip()
 
@@ -990,9 +1965,56 @@ async def cmd_show_stopwords(message: Message) -> None:
         return False
 
     if cmd in {"репорт", "жалоба"}:
-# ... existing code ...
+        if message.reply_to_message and not args:
+            await _do_report(message)
+            return True
+        return False
+
+    if not await is_admin(message):
+        return False
+
+    if cmd in {"разбан", "анбан", "unban"}:
+        if message.reply_to_message or args.lstrip("-").isdigit():
+            await _do_unban(message, args)
+            return True
+        return False
+
+    if not message.reply_to_message:
+        return False
+
+    if cmd in {"бан", "ban"}:
+        await _do_ban(message, args)
+        return True
+    if cmd in {"кик", "kick"}:
+        await _do_kick(message, args)
+        return True
+    if cmd in {"мут", "mute"}:
+        await _do_mute(message, args)
+        return True
+    if cmd in {"размут", "анмут", "unmute"}:
+        await _do_unmute(message)
+        return True
+    if cmd in {"варн", "пред", "warn"}:
+        await _do_warn(message, args)
+        return True
+    if cmd in {"анварн", "unwarn"}:
+        await _do_unwarn(message, args)
+        return True
+
+    return False
+
+
+async def _moderate_group_message(message: Message, allow_text_cmd: bool = True) -> None:
+    if getattr(message, "is_automatic_forward", False):
+        return
+    if message.sender_chat and message.sender_chat.id == message.chat.id:
+        return
+
     text_content = message.text or message.caption or ""
     if text_content.startswith("/"):
+        return
+
+    if allow_text_cmd and await _handle_text_command(message):
         return
 
     whitelist = await db_get_whitelist(message.chat.id)
@@ -1017,7 +2039,7 @@ async def cmd_show_stopwords(message: Message) -> None:
                 logger.error(f"Channel moderation failed: {e}")
         return
 
-    if not message.from_user:
+    if not message.from_user or message.from_user.is_bot:
         return
 
     user_is_admin = await is_admin(message)
@@ -1030,14 +2052,88 @@ async def cmd_show_stopwords(message: Message) -> None:
     action, reason = _detect_spam(message, whitelist, stopwords)
     if not action or not reason:
         return
-# ... existing code ...
+
+    if not await is_bot_admin(message.chat.id):
+        logger.warning(f"Bot is not admin in chat {message.chat.id}; cannot moderate.")
+        return
+
+    try:
+        await message.delete()
+    except Exception as e:
+        logger.warning(f"Failed to delete spam message: {e}")
+
+    if action == "ban":
+        try:
+            await _throttled_moderation_call(
+                lambda: bot.ban_chat_member(chat_id=message.chat.id, user_id=message.from_user.id, revoke_messages=True)
+            )
+            await db_set_warns(message.chat.id, message.from_user.id, 0)
+            await notify_admin_about_ban(message.chat, message.from_user, reason=reason)
+            warn_msg = await message.answer(
+                f"🚫 {message.from_user.mention_html()} <b>забанен</b>.\nПричина: {html.escape(reason)}",
+                parse_mode=ParseMode.HTML,
+            )
+            schedule_delete(warn_msg, 15)
+        except Exception as e:
+            logger.error(f"Auto-ban failed: {e}")
+        return
+
+    if action == "warn":
+        current_warns = await db_add_warn(message.chat.id, message.from_user.id)
+        if current_warns >= CFG.max_warns:
+            try:
+                await _throttled_moderation_call(
+                    lambda: bot.ban_chat_member(
+                        chat_id=message.chat.id,
+                        user_id=message.from_user.id,
+                        revoke_messages=True,
+                    )
+                )
+                await db_set_warns(message.chat.id, message.from_user.id, 0)
+                ban_reason = f"{reason} ({CFG.max_warns}/{CFG.max_warns} варнов)"
+                await notify_admin_about_ban(message.chat, message.from_user, reason=ban_reason)
+                warn_msg = await message.answer(
+                    f"🚫 {message.from_user.mention_html()} получил {CFG.max_warns} варна и <b>забанен</b>!\n"
+                    f"Последнее нарушение: {html.escape(reason)}",
+                    parse_mode=ParseMode.HTML,
+                )
+                schedule_delete(warn_msg, 20)
+            except Exception as e:
+                logger.error(f"Auto-warn ban failed: {e}")
+        else:
+            warn_msg = await message.answer(
+                f"⚠️ {message.from_user.mention_html()} получил предупреждение [{current_warns}/{CFG.max_warns}].\n"
+                f"Причина: {html.escape(reason)}",
+                parse_mode=ParseMode.HTML,
+            )
+            schedule_delete(warn_msg, 15)
+
+
+@dp.message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def handle_group_message(message: Message) -> None:
+    await _moderate_group_message(message, allow_text_cmd=True)
+
+
+@dp.edited_message(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))
+async def handle_edited_group_message(message: Message) -> None:
+    await _moderate_group_message(message, allow_text_cmd=False)
+
+
 async def main() -> None:
     global bot_id, bot_username
     await init_db()
     dp.message.outer_middleware(UserTrackingMiddleware())
-    dp.message.middleware(AntiFloodMiddleware(dm_limit=CFG.dm_flood_seconds, group_limit=CFG.group_flood_seconds))
+    dp.message.middleware(
+        AntiFloodMiddleware(dm_limit=CFG.dm_flood_seconds, group_cmd_limit=CFG.group_cmd_flood_seconds)
+    )
     backup_task = asyncio.create_task(periodic_backup_loop())
-# ... existing code ...
+    try:
+        me = await bot.get_me()
+        bot_id = me.id
+        bot_username = me.username or ""
+        logger.info(f"🚀 Adonis started as @{bot_username} (ID: {bot_id})")
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         backup_task.cancel()
         for task, _ in list(_pending_captchas.values()):
